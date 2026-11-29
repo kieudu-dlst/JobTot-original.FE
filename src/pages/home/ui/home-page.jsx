@@ -21,6 +21,8 @@ import { CareerResources } from "@/widgets/career-resources";
 import { useCandidateSession } from "@/features/authenticate";
 import { SaveJobButton } from "@/features/save-job";
 import { companiesApi, CompanyCard } from "@/entities/company";
+import { jobsApi } from "@/entities/job";
+import { withReadTimeout } from "@/shared/api/with-read-timeout";
 import { HomePosters } from "./home-posters";
 import "./home.css";
 
@@ -31,7 +33,6 @@ const tabs = [
   ["manager", "Quản lý / Trưởng phòng"],
   ["remote", "Remote / Hybrid"],
 ];
-const base = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
 
 export function HomePage() {
   return <HomeContent />;
@@ -43,31 +44,49 @@ function HomeContent() {
   const navigate = useNavigate();
   const resultsRef = useRef(null);
   const [overview, setOverview] = useState(null);
-  const [companies, setCompanies] = useState([]);
+  const [featured, setFeatured] = useState(null);
   const [result, setResult] = useState(null);
   const [query, setQuery] = useState({ keyword: "", provinceId: "", industryId: "" });
   const [tab, setTab] = useState("all");
   const [attempt, setAttempt] = useState(0);
   const [error, setError] = useState("");
   const [overviewError, setOverviewError] = useState("");
+  const [featuredError, setFeaturedError] = useState("");
   const [follows, setFollows] = useState({ accountId: null, ids: [] });
   const [pending, setPending] = useState([]);
 
   useEffect(() => {
     const controller = new AbortController();
     const timer = setTimeout(() => {
-      Promise.all([
-        companiesApi.metadata(controller.signal),
-        companiesApi.featured(controller.signal),
-      ])
-        .then(([metadata, featured]) => {
+      withReadTimeout((signal) => companiesApi.metadata(signal), controller.signal)
+        .then((metadata) => {
           if (!controller.signal.aborted) {
-            setOverview({ ...metadata, featured });
+            setOverview(metadata);
             setOverviewError("");
           }
         })
         .catch((failure) => {
           if (!controller.signal.aborted) setOverviewError(failure.message);
+        });
+    }, 0);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [attempt]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      withReadTimeout((signal) => companiesApi.featured(signal), controller.signal)
+        .then((items) => {
+          if (!controller.signal.aborted) {
+            setFeatured(items);
+            setFeaturedError("");
+          }
+        })
+        .catch((failure) => {
+          if (!controller.signal.aborted) setFeaturedError(failure.message);
         });
     }, 0);
     return () => {
@@ -84,22 +103,14 @@ function HomeContent() {
           pageSize: "100",
           ...(query.keyword && { keyword: query.keyword }),
           ...(query.provinceId && { provinceId: query.provinceId }),
+          ...(query.industryId && { industryId: query.industryId }),
         });
-        const [response, directory] = await Promise.all([
-          fetch(`${base}/api/jobs?${search}`, { signal: controller.signal }),
-          companiesApi.list(
-            new URLSearchParams({
-              pageSize: "100",
-              ...(query.industryId && { industryId: query.industryId }),
-            }),
-            controller.signal,
-          ),
-        ]);
-        if (!response.ok) throw new Error("Không thể tải việc làm. Vui lòng thử lại.");
-        const data = await response.json();
+        const data = await withReadTimeout(
+          (signal) => jobsApi.search(search, signal),
+          controller.signal,
+        );
         if (!controller.signal.aborted) {
           setResult({ ...data, query, loadedAt: Date.now() });
-          setCompanies(directory.items);
           setError("");
         }
       } catch (failure) {
@@ -157,9 +168,7 @@ function HomeContent() {
     }
   }
 
-  const companyById = new Map(companies.map((company) => [company.id, company]));
   const items = (result?.query === query ? result.items : []).filter((job) => {
-    if (query.industryId && !companyById.has(job.companyId)) return false;
     if (tab === "recent") return result.loadedAt - new Date(job.createdAt).getTime() <= 86400000;
     if (tab === "salary") return (job.salaryMax || job.salaryMin || 0) > 20000000;
     if (tab === "manager") return /quản lý|trưởng|manager|lead|head/i.test(job.title);
@@ -174,7 +183,10 @@ function HomeContent() {
       <title>Job Tốt | Tìm việc làm, kết nối doanh nghiệp và phát triển sự nghiệp</title>
       <AuthHeader userName={account?.fullName} loading={loading} />
       <main className="page-container">
-        <div className="home-discovery home-poster-discovery" style={{ display: "flex", flexDirection: "column" }}>
+        <div
+          className="home-discovery home-poster-discovery"
+          style={{ display: "flex", flexDirection: "column" }}
+        >
           <HomePosters />
           <form
             className="company-search home-search"
@@ -238,7 +250,12 @@ function HomeContent() {
               Tìm việc ngay
             </button>
           </form>
-
+          {overviewError && (
+            <div role="alert" className="company-error">
+              {overviewError}
+              <button onClick={() => setAttempt((value) => value + 1)}>Thử lại bộ lọc</button>
+            </div>
+          )}
         </div>
         <section className="company-featured" aria-labelledby="home-companies">
           <div className="company-section-heading">
@@ -254,18 +271,18 @@ function HomeContent() {
               <ArrowRight />
             </Link>
           </div>
-          {overviewError ? (
+          {featuredError ? (
             <div role="alert" className="company-error">
-              {overviewError}
+              {featuredError}
               <button onClick={() => setAttempt((value) => value + 1)}>Thử lại</button>
             </div>
-          ) : !overview ? (
+          ) : !featured ? (
             <p role="status" className="home-muted">
               Đang tải doanh nghiệp…
             </p>
-          ) : overview.featured.length ? (
+          ) : featured.length ? (
             <div className="company-featured-grid">
-              {overview.featured.slice(0, 4).map((company) => (
+              {featured.slice(0, 4).map((company) => (
                 <CompanyCard
                   key={company.id}
                   company={company}
@@ -325,7 +342,7 @@ function HomeContent() {
                     to={`/companies/${encodeURIComponent(job.companyId)}`}
                   >
                     <BadgeCheck />
-                    {companyById.get(job.companyId)?.name || "Xem thông tin doanh nghiệp"}
+                    {job.companyName || "Xem thông tin doanh nghiệp"}
                   </Link>
                   <div className="home-job-bottom">
                     <div>
